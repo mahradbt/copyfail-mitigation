@@ -1,0 +1,163 @@
+---
+# =============================================================================
+# CVE-2026-31431 (Copy Fail) — Mitigation Playbook
+# Temporarily disables algif_aead until a patched kernel is available
+#
+# Sources:
+#   https://cert.europa.eu/publications/security-advisories/2026-005/
+#   https://ubuntu.com/blog/copy-fail-vulnerability-fixes-available
+#   https://xint.io/blog/copy-fail-linux-distributions
+#
+# Impact of this mitigation:
+#   ✅ No impact on: dm-crypt/LUKS, kTLS, IPsec, OpenSSL, GnuTLS, NSS, SSH
+#   ⚠️  May affect: kcapi-* tools, OpenSSL if configured with afalg engine
+#
+# Prerequisites: run audit_algif_aead.yml before applying this playbook
+# =============================================================================
+- name: "CVE-2026-31431 | Mitigation — disable algif_aead"
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    modprobe_conf: /etc/modprobe.d/disable-algif.conf
+    backup_dir: /var/backup/copyfail_mitigation
+    skip_hosts: []
+
+  pre_tasks:
+
+    - name: "Abort if host is in skip list"
+      fail:
+        msg: "{{ inventory_hostname }} is in skip_hosts list — skipping."
+      when: inventory_hostname in skip_hosts
+
+    - name: "Print warning"
+      debug:
+        msg: |
+          ⚠️  Starting CVE-2026-31431 mitigation on {{ inventory_hostname }}
+          Kernel : {{ ansible_kernel }}
+          OS     : {{ ansible_distribution }} {{ ansible_distribution_version }}
+
+    # Final check — active AF_ALG users
+    - name: "Final check — active AF_ALG users"
+      shell: lsof 2>/dev/null | grep AF_ALG || true
+      register: af_alg_active
+      changed_when: false
+
+    - name: "Warn if AF_ALG is actively in use"
+      debug:
+        msg: |
+          ⚠️  WARNING: The following processes are using AF_ALG.
+          Review before proceeding:
+          {{ af_alg_active.stdout }}
+      when: af_alg_active.stdout | length > 0
+
+  tasks:
+
+    # -------------------------------------------------------------------------
+    - name: "Create backup directory"
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0700"
+
+    # -------------------------------------------------------------------------
+    - name: "Backup existing modprobe config if present"
+      copy:
+        src: "{{ modprobe_conf }}"
+        dest: "{{ backup_dir }}/disable-algif.conf.bak"
+        remote_src: true
+      when: modprobe_conf is file
+      ignore_errors: true
+
+    # -------------------------------------------------------------------------
+    - name: "Write modprobe blacklist for algif_aead"
+      copy:
+        content: |
+          # CVE-2026-31431 (Copy Fail) — Temporary mitigation
+          # Applied: {{ ansible_date_time.iso8601 }}
+          # Source: https://cert.europa.eu/publications/security-advisories/2026-005/
+          # Remove this file after patching the kernel and rebooting.
+          install algif_aead /bin/false
+        dest: "{{ modprobe_conf }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: modprobe_written
+
+    # -------------------------------------------------------------------------
+    - name: "Unload algif_aead module if currently loaded"
+      community.general.modprobe:
+        name: algif_aead
+        state: absent
+      register: rmmod_result
+      ignore_errors: true
+
+    - name: "Fallback rmmod if modprobe module unavailable"
+      command: rmmod algif_aead
+      when: rmmod_result is failed
+      register: rmmod_fallback
+      failed_when:
+        - rmmod_fallback.rc != 0
+        - "'not currently loaded' not in rmmod_fallback.stderr"
+        - "'No such module' not in rmmod_fallback.stderr"
+      changed_when: rmmod_fallback.rc == 0
+
+    # -------------------------------------------------------------------------
+    - name: "Verify module is no longer loaded"
+      command: lsmod
+      register: lsmod_post
+      changed_when: false
+
+    - name: "Assert algif_aead is unloaded"
+      assert:
+        that:
+          - "'algif_aead' not in lsmod_post.stdout"
+        fail_msg: >-
+          ❌ algif_aead is still loaded on {{ inventory_hostname }}.
+          Possibly in active use. Manual intervention required.
+        success_msg: >-
+          ✅ algif_aead successfully unloaded on {{ inventory_hostname }}.
+
+    # -------------------------------------------------------------------------
+    - name: "Update initramfs (Debian/Ubuntu)"
+      command: update-initramfs -u
+      when: ansible_os_family == "Debian"
+      changed_when: true
+
+    - name: "Update initramfs (RHEL/CentOS/Amazon Linux)"
+      command: dracut --force
+      when: ansible_os_family == "RedHat"
+      changed_when: true
+
+    # -------------------------------------------------------------------------
+    - name: "Log mitigation record"
+      copy:
+        content: |
+          CVE-2026-31431 mitigation applied
+          Host      : {{ inventory_hostname }}
+          Timestamp : {{ ansible_date_time.iso8601 }}
+          Kernel    : {{ ansible_kernel }}
+          OS        : {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Status    : algif_aead unloaded + blacklisted via modprobe
+          Revert    : rm {{ modprobe_conf }} && modprobe algif_aead (after kernel patch)
+        dest: "{{ backup_dir }}/mitigation.log"
+        mode: "0600"
+
+  post_tasks:
+
+    - name: "Summary"
+      debug:
+        msg: |
+          ✅ Mitigation complete on {{ inventory_hostname }}
+          ─────────────────────────────────────────
+          • algif_aead unloaded from running kernel
+          • Blacklisted in {{ modprobe_conf }}
+          • initramfs updated
+          ─────────────────────────────────────────
+          Next steps:
+          1. Monitor vendor channels for patched kernel
+          2. Apply kernel update when available
+          3. Reboot into patched kernel
+          4. Remove {{ modprobe_conf }} after patch confirmed
+          ─────────────────────────────────────────

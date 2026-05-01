@@ -1,0 +1,140 @@
+---
+# =============================================================================
+# CVE-2026-31431 (Copy Fail) — Audit Playbook
+# =============================================================================
+- name: "CVE-2026-31431 | Audit algif_aead usage"
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    report_dir: "/tmp/copyfail_audit"
+    report_file: "{{ report_dir }}/audit_{{ inventory_hostname }}.txt"
+
+  tasks:
+
+    # -------------------------------------------------------------------------
+    - name: "Create report directory"
+      file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: "0700"
+
+    # -------------------------------------------------------------------------
+    - name: "Check kernel version"
+      command: uname -r
+      register: kernel_version
+      changed_when: false
+
+    - name: "Print kernel version"
+      debug:
+        msg: "Kernel: {{ kernel_version.stdout }}"
+
+    # -------------------------------------------------------------------------
+    - name: "Check if algif_aead module is loaded"
+      command: lsmod
+      register: lsmod_output
+      changed_when: false
+
+    - name: "Set fact — module loaded"
+      set_fact:
+        algif_loaded: "{{ 'algif_aead' in lsmod_output.stdout }}"
+
+    - name: "Report module load status"
+      debug:
+        msg: >-
+          algif_aead is
+          {{ 'LOADED ⚠️' if algif_loaded else 'NOT loaded ✅' }}
+
+    # -------------------------------------------------------------------------
+    - name: "Check if any process uses AF_ALG socket"
+      shell: lsof 2>/dev/null | grep AF_ALG || true
+      register: af_alg_users
+      changed_when: false
+
+    - name: "Report AF_ALG socket users"
+      debug:
+        msg: >-
+          {% if af_alg_users.stdout | length > 0 %}
+          AF_ALG users found ⚠️:
+          {{ af_alg_users.stdout }}
+          {% else %}
+          No active AF_ALG socket users ✅
+          {% endif %}
+
+    # -------------------------------------------------------------------------
+    - name: "Check if OpenSSL afalg engine is active"
+      shell: openssl engine 2>/dev/null | grep -i afalg || true
+      register: openssl_afalg
+      changed_when: false
+
+    - name: "Report OpenSSL afalg engine"
+      debug:
+        msg: >-
+          {% if openssl_afalg.stdout | length > 0 %}
+          OpenSSL afalg engine ACTIVE ⚠️: {{ openssl_afalg.stdout }}
+          {% else %}
+          OpenSSL afalg engine not in use ✅
+          {% endif %}
+
+    # -------------------------------------------------------------------------
+    - name: "Check for known AF_ALG userspace tools"
+      shell: which kcapi-enc kcapi-dgst kcapi-rng kcapi-sym 2>/dev/null || true
+      register: kcapi_tools
+      changed_when: false
+
+    - name: "Report kcapi tools presence"
+      debug:
+        msg: >-
+          {% if kcapi_tools.stdout | length > 0 %}
+          kcapi tools found (potential AF_ALG users): {{ kcapi_tools.stdout }}
+          {% else %}
+          No kcapi tools found ✅
+          {% endif %}
+
+    # -------------------------------------------------------------------------
+    - name: "Check mitigation already applied"
+      stat:
+        path: /etc/modprobe.d/disable-algif.conf
+      register: mitigation_file
+
+    - name: "Report mitigation status"
+      debug:
+        msg: >-
+          Mitigation file:
+          {{ 'Already applied ✅' if mitigation_file.stat.exists else 'NOT applied ⚠️' }}
+
+    # -------------------------------------------------------------------------
+    - name: "Write report to file"
+      copy:
+        content: |
+          ===================================================
+          CVE-2026-31431 Audit Report — {{ inventory_hostname }}
+          Generated: {{ ansible_date_time.iso8601 }}
+          ===================================================
+
+          Kernel Version    : {{ kernel_version.stdout }}
+          OS                : {{ ansible_distribution }} {{ ansible_distribution_version }}
+          algif_aead loaded : {{ algif_loaded }}
+          AF_ALG users      : {{ af_alg_users.stdout if af_alg_users.stdout else 'None' }}
+          OpenSSL afalg     : {{ openssl_afalg.stdout if openssl_afalg.stdout else 'None' }}
+          kcapi tools       : {{ kcapi_tools.stdout if kcapi_tools.stdout else 'None' }}
+          Mitigation applied: {{ mitigation_file.stat.exists }}
+
+          VERDICT:
+          {% if algif_loaded and af_alg_users.stdout | length == 0 %}
+          Module loaded but NOT actively used — safe to apply mitigation.
+          {% elif algif_loaded and af_alg_users.stdout | length > 0 %}
+          Module loaded AND actively used — review before disabling.
+          {% else %}
+          Module not loaded — low immediate risk.
+          {% endif %}
+          ===================================================
+        dest: "{{ report_file }}"
+        mode: "0600"
+
+    - name: "Fetch report to controller"
+      fetch:
+        src: "{{ report_file }}"
+        dest: "./copyfail_reports/{{ inventory_hostname }}_audit.txt"
+        flat: true

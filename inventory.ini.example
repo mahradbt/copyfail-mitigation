@@ -1,0 +1,63 @@
+# =============================================================================
+# CVE-2026-31431 (Copy Fail) — Inventory Template
+# =============================================================================
+# Copy this file to inventory.ini and fill in your real hosts.
+# inventory.ini is gitignored — never commit real hostnames or IPs.
+#
+# Usage:
+#   cp inventory.ini.example inventory.ini
+#   # edit inventory.ini with your real targets
+#   ansible-playbook -i inventory.ini audit_algif_aead.yml
+#   ansible-playbook -i inventory.ini mitigate_copyfail.yml
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Group your hosts by role or environment — examples below.
+# Use either hostnames (preferred, resolved via DNS/SSH config) or IPs.
+# ---------------------------------------------------------------------------
+
+[web]
+web-01.example.com
+web-02.example.com ansible_user=ubuntu
+
+[db]
+db-01.example.com
+db-02.example.com ansible_user=ec2-user
+
+[app]
+app-01.example.com
+app-02.example.com
+
+# ---------------------------------------------------------------------------
+# Hosts confirmed to use kcapi or OpenSSL afalg engine — apply mitigation
+# only after manual review (use skip_hosts var in the playbook if needed).
+# ---------------------------------------------------------------------------
+[review_required]
+hsm-node-01.example.com
+
+# ---------------------------------------------------------------------------
+# [all:vars] — defaults applied to every host
+# Override per-group or per-host below as needed.
+# ---------------------------------------------------------------------------
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+# ansible_user=your_default_user
+# ansible_ssh_private_key_file=~/.ssh/id_ed25519
+# ansible_port=22
+
+# ---------------------------------------------------------------------------
+# Per-group overrides
+# ---------------------------------------------------------------------------
+[web:vars]
+# ansible_user=ubuntu
+
+[db:vars]
+# ansible_user=ec2-user
+
+# ---------------------------------------------------------------------------
+# Convenience group: all production hosts
+# ---------------------------------------------------------------------------
+[production:children]
+web
+db
+app
